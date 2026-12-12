@@ -1,6 +1,6 @@
 {
   "name": "dsh-scalpel",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Context surgery for DeepSeek Harness: compare two answers in the same session, and drop chosen turns from every later model request.",
   "keywords": [
@@ -52,6 +52,6 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.1-rc.1 <0.2.2"
+    "dsh": ">=0.2.1-rc.1 <0.4.0"
   }
 }
