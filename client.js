@@ -294,9 +294,14 @@ window.__ModuleLoader__.load({
     const questionOf = (node) => textOf(node?.data?.blocks ?? node?.data?.content).replace(/\s+/g, ' ').trim()
 
     // Walk the chat snapshot once: turns (user question) + the answers hanging off them.
+    // Snapshot identity changes on every publication, so a WeakMap keyed by it
+    // lets many user-action entries share one walk.
+    const turnsCache = new WeakMap()
     const turnsOf = (snapshot) => {
+      if (!snapshot) return []
+      const cached = turnsCache.get(snapshot)
+      if (cached) return cached
       const turns = []
-      if (!snapshot) return turns
       let current = null
       for (const key of snapshot.order ?? []) {
         const node = snapshot.nodes?.get?.(key)
@@ -308,7 +313,14 @@ window.__ModuleLoader__.load({
         }
         if (node.visibility === 'hidden') continue
         if (node.kind === 'user') {
-          current = { turn: turns.length + 1, question: questionOf(node), chars: 0, time: null, answers: [] }
+          current = {
+            turn: turns.length + 1,
+            question: questionOf(node),
+            chars: 0,
+            time: null,
+            answers: [],
+            userId: node.data?.messageId ?? node.data?.finalNode?.messageId ?? null,
+          }
           turns.push(current)
           continue
         }
@@ -324,11 +336,13 @@ window.__ModuleLoader__.load({
           text,
           chars: text.length,
           time,
+          step: typeof data.step === 'number' ? data.step : null,
           usage: data.usage ?? null,
         })
         current.chars += text.length
         if (!current.time) current.time = time
       }
+      turnsCache.set(snapshot, turns)
       return turns
     }
 
@@ -336,6 +350,94 @@ window.__ModuleLoader__.load({
       turns.flatMap((t) =>
         t.answers.map((a) => ({ ...a, turn: t.turn, question: t.question, usage: a.usage ?? t.usage ?? null }))
       )
+
+    const turnOfMessage = (snapshot, messageId) => {
+      if (!snapshot || messageId == null) return null
+      const want = String(messageId)
+      const hit = turnsOf(snapshot).find((t) => t.userId != null && String(t.userId) === want)
+      return hit ? hit.turn : null
+    }
+
+    // ---- shared rule bridge: one small cache + fan-out for the turn actions,
+    // the Session-panel activity and the compare panel. The host half owns the
+    // truth; every mutation is echoed to all subscribers immediately. ----
+    const apiRoot = () => {
+      try {
+        return new URL('dsh-scalpel/api/', document.baseURI).pathname
+      } catch {
+        return '/dsh-scalpel/api/'
+      }
+    }
+    const RULES_TTL = 2000
+    const ruleCache = new Map()
+    const ruleInflight = new Map()
+    const rulePeers = new Map()
+    const emitRules = (sid) => {
+      for (const fn of rulePeers.get(sid) ?? []) {
+        try {
+          fn()
+        } catch {
+          /* one bad listener must not stop the rest */
+        }
+      }
+    }
+    const subscribeRules = (sid, fn) => {
+      if (!sid) return () => {}
+      let peers = rulePeers.get(sid)
+      if (!peers) {
+        peers = new Set()
+        rulePeers.set(sid, peers)
+      }
+      peers.add(fn)
+      return () => {
+        peers.delete(fn)
+        if (peers.size === 0) rulePeers.delete(sid)
+      }
+    }
+    const loadRules = async (sid, force) => {
+      if (!sid) throw new Error('session required')
+      const hit = ruleCache.get(sid)
+      if (!force && hit && Date.now() - hit.at < RULES_TTL) return hit.data
+      // Many user-message actions mount together; one request serves them all.
+      const pending = ruleInflight.get(sid)
+      if (pending) return pending
+      const task = fetch(apiRoot() + 'rules?session=' + encodeURIComponent(sid), { cache: 'no-store' })
+        .then((res) => {
+          if (!res.ok) throw new Error('HTTP ' + res.status)
+          return res.json()
+        })
+        .then((data) => {
+          ruleCache.set(sid, { at: Date.now(), data })
+          return data
+        })
+        .finally(() => {
+          ruleInflight.delete(sid)
+        })
+      ruleInflight.set(sid, task)
+      return task
+    }
+    const mutateRule = async (sid, path, body) => {
+      if (!sid) throw new Error('session required')
+      const res = await fetch(apiRoot() + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ session: sid, ...body }),
+      })
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      const data = await res.json()
+      ruleCache.set(sid, { at: Date.now(), data })
+      emitRules(sid)
+      return data
+    }
+    const rangesOf = (rules) => (Array.isArray(rules?.dropTurns) ? rules.dropTurns : []).filter((r) => Array.isArray(r) && r.length >= 2)
+    const exactRange = (rules, turn) => rangesOf(rules).some((r) => Number(r[0]) === turn && Number(r[1]) === turn)
+    const coveringRange = (rules, turn) => rangesOf(rules).find((r) => turn >= Number(r[0]) && turn <= Number(r[1])) ?? null
+    const rangeLabel = (r) => (Number(r[0]) === Number(r[1]) ? `#${r[0]}` : `#${r[0]}–#${r[1]}`)
+    const rangeId = (r) => `range-${r[0]}-${r[1]}`
+    const rangeFromId = (id) => {
+      const m = /^range-(\d+)-(\d+)$/.exec(String(id ?? ''))
+      return m ? [Number(m[1]), Number(m[2])] : null
+    }
 
     // Same question asked more than once → the two answers are directly comparable.
     const autoPairs = (turns) => {
@@ -588,6 +690,23 @@ window.__ModuleLoader__.load({
       '.sc-cmd{display:flex;gap:8px;align-items:center;margin:6px 14px 10px;padding:6px 10px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-markdown-code-block)}',
       '.sc-cmd code{flex:1;min-width:0;overflow:auto;white-space:pre;background:none;border:0;padding:0;color:var(--dsw-alias-label-primary);font-family:var(--dsh-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:12px;line-height:18px}',
       '.sc-flash{color:var(--dsw-alias-state-success-primary);font-size:12px}',
+      // turn-level drop action (conversation.chat.user-actions)
+      '.sc-turn-drop{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:12px;line-height:18px;cursor:pointer;white-space:nowrap}',
+      '.sc-turn-drop:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+      '.sc-turn-drop[data-on=true]{color:var(--dsw-alias-state-warn-primary)}',
+      '.sc-turn-drop:disabled{opacity:.45;cursor:default;background:transparent}',
+      '.sc-turn-drop:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary)}',
+      // session-panel activity item body
+      '.sc-act{margin:4px 0 6px;padding:8px 10px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-size:12.5px;line-height:19px}',
+      '.sc-act-row{display:flex;align-items:center;gap:8px}',
+      '.sc-act-row + .sc-act-row{margin-top:4px}',
+      '.sc-act-meta{color:var(--dsw-alias-label-tertiary);font-size:12px}',
+      '.sc-act-btn{height:22px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:12px;line-height:20px;cursor:pointer;white-space:nowrap}',
+      '.sc-act-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+      '.sc-act-btn:disabled{opacity:.45;cursor:default}',
+      // per-answer request inspector entry
+      '.sc-inspect{height:20px;padding:0 6px;border:0;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-markdown-code-block);color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:11.5px;line-height:18px;cursor:pointer}',
+      '.sc-inspect:hover{color:var(--dsw-alias-label-primary)}',
     ].join('\n')
 
     // Keep the style tag in sync instead of injecting once: on hot reload the
@@ -1030,6 +1149,9 @@ window.__ModuleLoader__.load({
 
       const vh = (i, ans, total) => {
         const u = usageParts(ans && ans.usage)
+        // 0.3.0 adds inspectRequest to conversation.view: open the real request
+        // that produced this answer, instead of guessing from the audit file.
+        const canInspect = typeof props.inspectRequest === 'function' && ans && ans.step != null
         return h(
           'div',
           { key: `vh${i}`, className: 'sc-vh' + (i < total - 1 ? ' sc-vh-l' : '') },
@@ -1037,6 +1159,24 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'sc-vh-title' },
             h('span', { className: 't' }, ans ? `#${ans.turn}${ans.time ? ' · ' + clock(ans.time) : ''} · ${ans.chars} 字` : '未选择'),
+            canInspect
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'sc-inspect',
+                    title: '查看这一轮真实发给模型的请求（含被摘除的部分）',
+                    onClick: () => {
+                      try {
+                        props.inspectRequest(ans.turn, ans.step)
+                      } catch (err) {
+                        console.warn('[dsh-scalpel] inspectRequest failed: ' + (err?.message ?? err))
+                      }
+                    },
+                  },
+                  '请求'
+                )
+              : null,
             h('span', { className: 'sc-tag' }, labels[i])
           ),
           h('div', { className: 'sc-vh-meta' }, ans ? ans.question || '（无提问文本）' : '从上面的下拉里选一条回答'),
@@ -1343,6 +1483,144 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---- turn-level drop action (0.3.0: conversation.chat.user-actions) ----
+    // Each durable user message grows one button: drop or restore exactly that
+    // turn without opening the compare panel. The live turn is never offered.
+    function TurnDropAction(props) {
+      ensureStyles()
+      const useChat = props.useChat
+      const sessionId = props.sessionId ? String(props.sessionId) : ''
+      const messageId = props.messageId
+      const turn = useChat ? useChat((s) => turnOfMessage(s, messageId)) : null
+      const liveTurn = useChat ? useChat((s) => turnsOf(s).length) : 0
+      const [rules, setRules] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+
+      React.useEffect(() => {
+        if (!sessionId || turn == null) return undefined
+        let mounted = true
+        const refresh = (force) => {
+          loadRules(sessionId, force)
+            .then((r) => {
+              if (mounted) setRules(r)
+            })
+            .catch(() => {
+              if (mounted) setRules(null)
+            })
+        }
+        refresh(false)
+        const off = subscribeRules(sessionId, () => refresh(true))
+        return () => {
+          mounted = false
+          off()
+        }
+      }, [sessionId, turn])
+
+      if (turn == null) return null
+      const live = liveTurn > 0 && turn === liveTurn
+      const active = Boolean(exactRange(rules, turn) || coveringRange(rules, turn))
+      const act = () => {
+        if (busy || live || !sessionId) return
+        setBusy(true)
+        mutateRule(sessionId, active ? 'undrop' : 'drop', { from: turn, to: turn })
+          .then((r) => setRules(r))
+          .catch(() => {})
+          .finally(() => setBusy(false))
+      }
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'sc-turn-drop',
+          'data-on': active ? 'true' : 'false',
+          disabled: live || busy,
+          title: live ? '当前这一轮正在回答，不能摘除' : active ? '恢复这一轮：重新进入后续请求' : '从之后的每次模型请求里摘掉这一轮',
+          onClick: act,
+        },
+        active ? '已摘·恢复' : '摘除本轮'
+      )
+    }
+
+    // ---- Session-panel activity body / row action (0.3.0 session panel) ----
+    function ScalpelActivityContent(props) {
+      ensureStyles()
+      const sessionId = props.sessionId ? String(props.sessionId) : ''
+      const [rules, setRules] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const range = rangeFromId(props.itemId)
+
+      React.useEffect(() => {
+        if (!sessionId) return undefined
+        let mounted = true
+        const refresh = (force) => {
+          loadRules(sessionId, force)
+            .then((r) => {
+              if (mounted) setRules(r)
+            })
+            .catch(() => {})
+        }
+        refresh(false)
+        const off = subscribeRules(sessionId, () => refresh(true))
+        return () => {
+          mounted = false
+          off()
+        }
+      }, [sessionId])
+
+      if (!range) return null
+      const dry = rules?.dryRun === true
+      const undo = () => {
+        if (busy || !sessionId) return
+        setBusy(true)
+        mutateRule(sessionId, 'undrop', { from: range[0], to: range[1] })
+          .then((r) => setRules(r))
+          .catch(() => {})
+          .finally(() => setBusy(false))
+      }
+      return h(
+        'div',
+        { className: 'sc-act' },
+        h(
+          'div',
+          { className: 'sc-act-row' },
+          h('span', null, `轮次 ${rangeLabel(range)} 不再进入后续模型请求`),
+          dry ? h('span', { className: 'sc-act-meta' }, '预演模式，尚未生效') : null
+        ),
+        h(
+          'div',
+          { className: 'sc-act-row' },
+          h('button', { type: 'button', className: 'sc-act-btn', disabled: busy, onClick: undo }, '恢复'),
+          h('span', { className: 'sc-act-meta' }, '下一轮请求起生效')
+        )
+      )
+    }
+
+    function ScalpelActivityRowActions(props) {
+      const sessionId = props.sessionId ? String(props.sessionId) : ''
+      const [busy, setBusy] = React.useState(false)
+      const range = rangeFromId(props.itemId)
+      if (!range) return null
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'sc-act-btn',
+          disabled: busy,
+          title: `恢复第 ${rangeLabel(range)} 轮`,
+          onClick: () => {
+            if (busy || !sessionId) return
+            setBusy(true)
+            mutateRule(sessionId, 'undrop', { from: range[0], to: range[1] })
+              .catch(() => {})
+              .finally(() => setBusy(false))
+          },
+        },
+        '恢复'
+      )
+    }
+
+    const SCALPEL_ACTIVITY_ID = 'dsh-scalpel'
+
     const mount = (ctx, slot, register) => {
       // 直接注册：立即生效，不依赖 inject 的时序
       try {
@@ -1395,6 +1673,89 @@ window.__ModuleLoader__.load({
             CompareAction
           )
         )
+
+        // 0.3.0: one action per durable user message drops/restores that turn.
+        mount(ctx, 'conversation.chat.user-actions', () =>
+          ctx.slots.register(
+            { name: 'conversation.chat.user-actions', id: 'dsh-scalpel-turn', order: 40 },
+            TurnDropAction
+          )
+        )
+
+        // 0.3.0: report every drop rule as a Session-panel activity, with a
+        // row-level restore and an expanded explanation. Absent on 0.2.x.
+        try {
+          if (typeof ctx.inject === 'function') {
+            ctx.inject(['sessionPanelActivities'], (scope) => {
+              const svc = scope.sessionPanelActivities
+              if (!svc || typeof svc.register !== 'function') return
+              try {
+                scope.effect(
+                  () =>
+                    svc.register({
+                      id: SCALPEL_ACTIVITY_ID,
+                      order: 150,
+                      title: () => '上下文手术',
+                      showOnIsland: true,
+                      observe: (sessionId) => {
+                        const sid = String(sessionId)
+                        let cachedRules = null
+                        let cached = []
+                        const build = () => {
+                          cached = rangesOf(cachedRules).map((r) => ({
+                            id: rangeId(r),
+                            status: 'done',
+                            text: `摘除 ${rangeLabel(r)} 轮${cachedRules?.dryRun === true ? '（预演）' : ''}`,
+                            time: null,
+                            action: { kind: 'expand' },
+                            weight: 0.5,
+                          }))
+                          return cached
+                        }
+                        return {
+                          getSnapshot: () => cached,
+                          subscribe: (listener) => {
+                            let alive = true
+                            const load = () => {
+                              loadRules(sid, true)
+                                .then((r) => {
+                                  if (!alive) return
+                                  cachedRules = r
+                                  build()
+                                  listener()
+                                })
+                                .catch(() => {})
+                            }
+                            load()
+                            const off = subscribeRules(sid, load)
+                            return () => {
+                              alive = false
+                              off()
+                            }
+                          },
+                        }
+                      },
+                    }),
+                  'scalpel: session activity'
+                )
+              } catch (err) {
+                console.warn('[dsh-scalpel] activity register failed: ' + (err?.message ?? err))
+              }
+              const slots = scope.slots ?? ctx.slots
+              const keyed = (name, component) => {
+                try {
+                  slots.register({ name, key: SCALPEL_ACTIVITY_ID }, component)
+                } catch (err) {
+                  console.warn('[dsh-scalpel] activity slot ' + name + ' failed: ' + (err?.message ?? err))
+                }
+              }
+              keyed('conversation.session.panel.activity.item.content', ScalpelActivityContent)
+              keyed('conversation.session.panel.activity.item.actions', ScalpelActivityRowActions)
+            })
+          }
+        } catch (err) {
+          console.warn('[dsh-scalpel] session panel unavailable: ' + (err?.message ?? err))
+        }
       },
     }
   },
