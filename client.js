@@ -1621,28 +1621,29 @@ window.__ModuleLoader__.load({
 
     const SCALPEL_ACTIVITY_ID = 'dsh-scalpel'
 
-    const mount = (ctx, slot, register) => {
-      // 直接注册：立即生效，不依赖 inject 的时序
-      try {
-        register()
-      } catch (err) {
-        console.warn('[dsh-scalpel] direct register failed for ' + slot + ': ' + (err?.message ?? err))
-      }
-      // 再走一遍官方惯用的 inject（同一 id 会替换上面那条，不会重复）
-      try {
-        if (typeof ctx.slots.inject === 'function') {
-          ctx.slots.inject(slot, () => {
-            try {
-              return register()
-            } catch (err) {
-              console.warn('[dsh-scalpel] inject register failed for ' + slot + ': ' + (err?.message ?? err))
-            }
-          })
+    // 0.3.0 起槽位由父级 entry 的 children 表延迟声明（插件 apply 时往往还没声明），
+    // 所以只能走声明感知的 slots.inject：已声明时同步执行，未声明时等声明完成再执行。
+    const mountTo = (slots, slot, register) => {
+      const run = () => {
+        try {
+          return register()
+        } catch (err) {
+          console.warn('[dsh-scalpel] register failed for ' + slot + ': ' + (err?.message ?? err))
         }
-      } catch (err) {
-        console.warn('[dsh-scalpel] inject unavailable for ' + slot + ': ' + (err?.message ?? err))
       }
+      if (typeof slots?.inject === 'function') {
+        try {
+          slots.inject(slot, run)
+        } catch (err) {
+          console.warn('[dsh-scalpel] inject unavailable for ' + slot + ': ' + (err?.message ?? err))
+        }
+        return
+      }
+      // 0.2.x 没有声明感知的 inject：退回直接注册（仅槽位已声明时可行）。
+      run()
     }
+
+    const mount = (ctx, slot, register) => mountTo(ctx.slots, slot, register)
 
     return {
       inject: ['slots'],
@@ -1742,13 +1743,10 @@ window.__ModuleLoader__.load({
                 console.warn('[dsh-scalpel] activity register failed: ' + (err?.message ?? err))
               }
               const slots = scope.slots ?? ctx.slots
-              const keyed = (name, component) => {
-                try {
+              const keyed = (name, component) =>
+                mountTo(slots, name, () =>
                   slots.register({ name, key: SCALPEL_ACTIVITY_ID }, component)
-                } catch (err) {
-                  console.warn('[dsh-scalpel] activity slot ' + name + ' failed: ' + (err?.message ?? err))
-                }
-              }
+                )
               keyed('conversation.session.panel.activity.item.content', ScalpelActivityContent)
               keyed('conversation.session.panel.activity.item.actions', ScalpelActivityRowActions)
             })

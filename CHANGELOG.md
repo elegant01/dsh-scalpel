@@ -3,6 +3,16 @@
 本文件记录 dsh-scalpel 的对外版本变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.1.2] - 2026-12-14
+
+修复 dsh 0.3.0 下的槽位注册时机问题。
+
+### 修复
+
+- 槽位注册统一改为声明感知的 `slots.inject`：已声明时同步注册，未声明时等父级 `children` 表声明提交后再注册。消除启动时 `conversation.view`、`conversation.chat.assistant-actions`、`conversation.chat.user-actions` 的 direct register 报错。
+- 会话面板「上下文手术」活动的内容与行尾恢复按钮，改为等 `conversation.chat.aside` 声明后再注册；此前在 `sessionPanelActivities` 服务就绪时抢注册必定失败且不重试，导致活动行展开区为空、行尾恢复按钮缺失。
+- 0.2.x 没有 `slots.inject` 时仍退回直接注册，旧宿主行为不变。
+
 ## [1.1.1] - 2026-12-13
 
 ### 变更
