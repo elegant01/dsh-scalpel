@@ -18,6 +18,14 @@ DeepSeek Harness 的**上下文手术刀**。只做两件事：
 - **会话面板手术记录**：每次摘除在会话面板 Activity 区留一条记录，行尾可恢复、展开看说明；
 - **请求检查器直达**：对比页每条回答旁的「请求」按钮直接打开宿主该轮真实模型请求的 inspector。
 
+1.2 新增（P0–P4 全量）：
+
+- **对比可统计可回看**：`summary` 给出相似度百分比、新增/删除/修改段落数与 token 差值；每次 compare 落盘 `~/.dsh/scalpel-compare.jsonl`，面板「对比历史」可回看；三轮对比新增「共同差异」视图，标出仅某轮出现的段落；
+- **剔除建议引擎**：面板按需分析会话，列出候选区间、理由与预计节省量，逐条确认后写入规则文件（不自动应用）；
+- **效果可观测**：应用规则时估算缓存前缀失效代价（标注「估算」），追踪剔除后若干轮的回答长度/工具调用/疑似信息缺失表述，「已生效」区提示下次请求触发缓存重建；
+- **规则模板**：`tool-only` / `first-n` / `before-round` 三类模板存 `~/.dsh/scalpel-templates.json`，实例化预览后写入绝对轮号区间，支持导入导出；
+- **轮次结构视图**：回合表带类型标签，基于 `tool_use`/`tool_result` 匹配推断依赖，剔除预览给出缺失前置结果警告。
+
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![dsh-plugin](https://img.shields.io/badge/topic-dsh--plugin-8b5cf6)
 
@@ -139,6 +147,7 @@ scalpel compare <session|latest> --a N --b M [--json]
 scalpel drop <session|latest> --from N [--to M] [--dry]
 scalpel undrop <session|latest> [--all]
 scalpel rules
+scalpel history [--limit N]   # 回看 compare 落盘的历史摘要
 scalpel audit [--limit N]
 scalpel doctor          # 装了但没生效时先用它
 scalpel --version | --help
@@ -167,10 +176,11 @@ scalpel doctor
 
 | 文件 | 作用 |
 | --- | --- |
-| `lib/index.js` | 宿主半：pre-step 过滤、规则读写、审计、首轮探针 |
-| `lib/compare-core.js` | 纯函数对比核心（分块 / LCS 对齐 / 词级 diff），宿主与浏览器共用 |
+| `lib/index.js` | 宿主半：pre-step 过滤、规则读写、审计、首轮探针、按需分析/模板/缓存代价桥接口 |
+| `lib/compare-core.js` | 纯函数对比核心（分块 / LCS 对齐 / 词级 diff / 三轮共同差异），宿主与浏览器共用 |
+| `lib/analysis.js` | 按需分析：轮次结构/依赖推断、剔除建议、模板实例化、行为追踪、token 权重 |
 | `lib/session.js` | 会话文件解码与轮次提取 |
-| `client.js` | 客户端半：对比 tab、⚖ 按钮、对比面板（对比 / 删除范围两种模式、自动配对、搜索、复制 Markdown） |
+| `client.js` | 客户端半：对比 tab、⚖ 按钮、对比面板（对比摘要 / 三轮共同差异 / 对比历史 / 剔除建议 / 模板 / 行为追踪 / 结构视图） |
 | `bin/scalpel.mjs` | CLI |
 | `cordis.patch.yml` | 挂载入口 |
 

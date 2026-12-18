@@ -11,6 +11,7 @@ const DSH = join(homedir(), '.dsh')
 const RULES = join(DSH, 'scalpel-drop.json')
 const AUDIT = join(DSH, 'scalpel-audit.jsonl')
 const PROBE = join(DSH, 'scalpel-probe.json')
+const COMPARE_LOG = join(DSH, 'scalpel-compare.jsonl')
 const PKG_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 const args = process.argv.slice(2)
@@ -54,6 +55,16 @@ function audit(entry) {
   appendFileSync(AUDIT, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', 'utf8')
 }
 
+// P0-2: every compare lands one line in scalpel-compare.jsonl for the panel's
+// history view. Best-effort only — a broken log must never fail a compare.
+function logCompare(entry) {
+  try {
+    appendFileSync(COMPARE_LOG, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n', 'utf8')
+  } catch {
+    /* compare history is best-effort */
+  }
+}
+
 function fmtTime(ms) {
   if (!ms) return '--:--'
   const d = new Date(ms)
@@ -89,15 +100,32 @@ const commands = {
     const a = Number(flag('a'))
     const b = Number(flag('b'))
     if (!a || !b) throw new Error('usage: scalpel compare <session|latest> --a 2 --b 5')
+    const third = Number(flag('c'))
     const left = s.turns.find((t) => t.index === a)
     const right = s.turns.find((t) => t.index === b)
     if (!left || !right) throw new Error(`turn ${a} or ${b} not found (session has ${s.turns.length})`)
+    const thirdTurn = third ? s.turns.find((t) => t.index === third) : null
+    if (third && !thirdTurn) throw new Error(`turn ${third} not found (session has ${s.turns.length})`)
     const result = compareAnswers(left.text, right.text)
+    // P0-1: similarity / paragraph deltas / token delta ride in `summary`.
+    // P0-2: record the compare for later review in the panel.
+    logCompare({
+      session: s.id,
+      from: a,
+      to: b,
+      ...(thirdTurn ? { third } : {}),
+      similarityPct: result.summary.similarityPct,
+      changedParagraphs: result.summary.added + result.summary.removed + result.summary.modified,
+      stats: result.stats,
+      summary: result.summary,
+    })
     if (has('json')) {
-      console.log(JSON.stringify({ stats: result.stats, rows: result.rows }, null, 2))
+      console.log(JSON.stringify({ session: s.id, from: a, to: b, ...(thirdTurn ? { third } : {}), stats: result.stats, summary: result.summary, rows: result.rows }, null, 2))
       return
     }
     console.log(`# turn ${a} (${left.chars}字)  vs  turn ${b} (${right.chars}字)`)
+    const sm = result.summary
+    console.log(`# 相似度 ${sm.similarityPct}% · 新增 ${sm.added} · 删除 ${sm.removed} · 修改 ${sm.modified} · token 差 ${sm.tokenDelta > 0 ? '+' : ''}${sm.tokenDelta}`)
     console.log(`# ${result.stats.total} blocks — ${result.stats.same} same, ${result.stats.changed} changed, ${result.stats.only} only`)
     for (const row of result.rows) {
       if (row.same) {
@@ -171,6 +199,28 @@ const commands = {
     const limit = Number(flag('limit', 20))
     const lines = readFileSync(AUDIT, 'utf8').trim().split('\n').slice(-limit)
     for (const l of lines) console.log(l)
+  },
+
+  // P0-2: review the persisted compare history (panel reads the same file).
+  history() {
+    if (!existsSync(COMPARE_LOG)) return console.log('no compare history yet')
+    const limit = Number(flag('limit', 20))
+    const sessionFilter = flag('session', null)
+    let lines = readFileSync(COMPARE_LOG, 'utf8').trim().split('\n').filter(Boolean)
+    if (sessionFilter) lines = lines.filter((l) => {
+      try { return JSON.parse(l).session?.startsWith(sessionFilter) } catch { return false }
+    })
+    lines = lines.slice(-limit)
+    if (has('json')) {
+      console.log(JSON.stringify(lines.map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean), null, 2))
+      return
+    }
+    for (const l of lines) {
+      try {
+        const e = JSON.parse(l)
+        console.log(`${String(e.time ?? '').slice(11, 19)}  ${String(e.session ?? '').slice(0, 8)}  #${e.from}×#${e.to}${e.third ? `×#${e.third}` : ''}  相似 ${e.similarityPct}%  差异段 ${e.changedParagraphs}`)
+      } catch { /* skip torn line */ }
+    }
   },
 
   async doctor() {
@@ -327,6 +377,7 @@ const commands = {
   scalpel sessions [--limit N]
   scalpel turns <session|latest> [--json]
   scalpel compare <session|latest> --a N --b M [--json]
+  scalpel history [--limit N] [--session ID] [--json]
   scalpel drop <session|latest> --from N [--to M] [--dry]
   scalpel undrop <session|latest> [--all]
   scalpel rules

@@ -170,6 +170,34 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    const tokenCount = (s) => (String(s ?? '').match(/[A-Za-z0-9_]+|[\u4e00-\u9fff]|\s+|[^\s]/g) ?? []).length
+
+    // P0-1: a compact summary carried alongside the structural stats.
+    const similarityOf = (a, b) => {
+      const A = [...norm(a)]
+      const B = [...norm(b)]
+      if (A === B || (a === b)) return 100
+      if (!A.length || !B.length) return 0
+      if (A.length > 2000 || B.length > 2000) {
+        const set = new Set(B)
+        let hit = 0
+        for (const c of A) if (set.has(c)) hit += 1
+        return Math.round((hit / Math.max(A.length, B.length)) * 1000) / 10
+      }
+      let prev = new Array(B.length + 1).fill(0)
+      let cur = new Array(B.length + 1).fill(0)
+      for (let i = 1; i <= A.length; i += 1) {
+        for (let j = 1; j <= B.length; j += 1) {
+          cur[j] = A[i - 1] === B[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1])
+        }
+        const t = prev
+        prev = cur
+        cur = t
+        cur.fill(0)
+      }
+      return Math.round((prev[B.length] / Math.max(A.length, B.length)) * 1000) / 10
+    }
+
     const compare = (a, b) => {
       const rows = align(splitBlocks(a), splitBlocks(b))
       let same = 0
@@ -180,7 +208,20 @@ window.__ModuleLoader__.load({
         else if (r.left && r.right) changed += 1
         else only += 1
       }
-      return { rows, stats: { same, changed, only, total: rows.length } }
+      const added = rows.filter((r) => !r.left && r.right).length
+      const removed = rows.filter((r) => r.left && !r.right).length
+      const modified = rows.filter((r) => r.left && r.right && !r.same).length
+      return {
+        rows,
+        stats: { same, changed, only, total: rows.length },
+        summary: {
+          similarityPct: similarityOf(a, b),
+          added,
+          removed,
+          modified,
+          tokenDelta: tokenCount(b) - tokenCount(a),
+        },
+      }
     }
 
     // Match blocks of B against A; unmatched B blocks are kept with the number
@@ -234,10 +275,26 @@ window.__ModuleLoader__.load({
       const emitGap = (gap) => {
         const bs = ab.extra.get(gap) ?? []
         const cs = ac.extra.get(gap) ?? []
-        const len = Math.max(bs.length, cs.length)
-        for (let k = 0; k < len; k += 1) {
-          rows.push({ sides: [null, bs[k] === undefined ? null : B[bs[k]], cs[k] === undefined ? null : C[cs[k]]] })
+        // B/C extras at the same gap are NOT paired by position: two
+        // paragraphs unique to different rounds must stay on separate rows so
+        // the `only` marker is unambiguous. Pair only genuinely same text.
+        const usedC = new Set()
+        for (const bj of bs) {
+          let best = -1
+          let score = 0
+          for (const cj of cs) {
+            if (usedC.has(cj)) continue
+            const s = sim(norm(B[bj]), norm(C[cj]))
+            if (s > score) { score = s; best = cj }
+          }
+          if (best >= 0 && score >= SAME) {
+            usedC.add(best)
+            rows.push({ sides: [null, B[bj], C[best]] })
+          } else {
+            rows.push({ sides: [null, B[bj], null] })
+          }
         }
+        for (const cj of cs) if (!usedC.has(cj)) rows.push({ sides: [null, null, C[cj]] })
       }
       for (let i = 0; i < A.length; i += 1) {
         emitGap(i)
@@ -248,16 +305,18 @@ window.__ModuleLoader__.load({
       emitGap(A.length)
       let same = 0
       let changed = 0
-      let only = 0
+      const only = [0, 0, 0]
       const marked = rows.map((r) => {
-        const present = r.sides.filter((t) => t != null)
-        const isSame = present.length >= 2 && present.every((t) => t === present[0])
+        // P0-3: `only` = indices of the rounds that contain this paragraph.
+        // A row present in exactly one round is that round's unique content.
+        const present = r.sides.map((t, i) => (t != null ? i : -1)).filter((i) => i >= 0)
+        const isSame = present.length >= 2 && present.every((i) => r.sides[i] === r.sides[present[0]])
         if (isSame) same += 1
-        else if (present.length === 3) changed += 1
-        else only += 1
-        return { ...r, same: isSame }
+        else if (present.length >= 2) changed += 1
+        else only[present[0]] += 1
+        return { ...r, only: present, same: isSame }
       })
-      return { rows: marked, stats: { same, changed, only, total: marked.length } }
+      return { rows: marked, stats: { same, changed, onlyA: only[0], onlyB: only[1], onlyC: only[2], only: only[0] + only[1] + only[2], total: marked.length } }
     }
 
     // Rough per-turn token weights for the budget planner. Measured prompt sizes
@@ -681,6 +740,26 @@ window.__ModuleLoader__.load({
       '.sc-drop-actions{display:flex;gap:8px;flex:none;margin-left:auto}',
       '.sc-btn:disabled{opacity:.45;cursor:default}',
       '.sc-btn:disabled:hover{background:var(--dsw-alias-bg-layer-2,#fff);border-color:var(--dsw-alias-border-l2,rgba(0,0,0,.12));color:var(--dsw-alias-label-secondary)}',
+      // P0/P1/P2/P3/P4 panels — all reuse DSH theme tokens, no hard-coded colours.
+      '.sc-mi{display:flex;width:100%;align-items:center;gap:8px;padding:7px 12px;border:0;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(0,0,0,.08));background:transparent;color:inherit;font-family:inherit;text-align:left;cursor:pointer}',
+      '.sc-mi:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.sc-mi-text{flex:1;min-width:0;font-size:12.5px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.sc-sect{padding:8px 14px;border-bottom:.5px solid var(--dsw-alias-border-l1,rgba(0,0,0,.06))}',
+      '.sc-sect-h{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
+      '.sc-sugg{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;margin:3px 0;border:1px solid var(--dsw-alias-border-l1,rgba(0,0,0,.08));border-radius:8px;background:var(--dsw-alias-bg-layer-1)}',
+      '.sc-sugg-body{flex:1;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
+      '.sc-sugg-tag{flex:none;padding:0 6px;border-radius:10px;background:var(--dsw-alias-markdown-tag);color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:18px}',
+      '.sc-cost{color:var(--dsw-alias-state-warn-primary,#d97706);font-size:12px}',
+      '.sc-btable{width:100%;border-collapse:collapse;font-size:12px;line-height:18px}',
+      '.sc-btable th,.sc-btable td{padding:4px 8px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(0,0,0,.08));text-align:left;color:var(--dsw-alias-label-secondary)}',
+      '.sc-btable th{font-weight:600;color:var(--dsw-alias-label-tertiary)}',
+      '.sc-miss{color:var(--dsw-alias-state-warn-primary,#d97706);font-weight:600}',
+      '.sc-ttag{flex:none;min-width:74px;text-align:center;padding:0 5px;border-radius:10px;font-size:10.5px;line-height:16px;font-weight:600;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-tertiary)}',
+      '.sc-ttag-tool{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4b6bff) 14%,transparent);color:var(--dsw-alias-brand-text,#4b6bff)}',
+      '.sc-ttag-final{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 14%,transparent);color:var(--dsw-alias-state-success-primary,#16a34a)}',
+      '.sc-ttag-user{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}',
+      '.sc-tdep{color:var(--dsw-alias-state-warn-primary,#d97706);font-size:11px}',
+      '.sc-trow{grid-template-columns:44px 52px 74px 1fr 178px}',
       '.sc-turns{flex:0 1 auto;max-height:46vh;min-height:0;overflow:auto;padding:4px 14px 8px}',
       '.sc-trow{display:grid;grid-template-columns:44px 52px 1fr 178px;gap:10px;align-items:baseline;padding:7px 8px;border-bottom:.5px solid var(--dsw-alias-border-l1);cursor:pointer;font-size:13px;line-height:20px}',
       '.sc-tok{text-align:right;white-space:nowrap}',
@@ -883,6 +962,22 @@ window.__ModuleLoader__.load({
       const [planNote, setPlanNote] = React.useState('')
       const [rules, setRules] = React.useState(null)
       const [ruleNote, setRuleNote] = React.useState('')
+      // P0-2: persisted compare history; P0-3: pairwise vs common-diff view.
+      const [history, setHistory] = React.useState([])
+      const [showHistory, setShowHistory] = React.useState(false)
+      const [diffView, setDiffView] = React.useState('pair')
+      const [tplKind, setTplKind] = React.useState('tool-only')
+      const [tplN, setTplN] = React.useState(3)
+      const [tplRound, setTplRound] = React.useState(8)
+      // P1/P2/P4: on-demand analysis, templates and cost estimate.
+      const [analysis, setAnalysis] = React.useState(null)
+      const [analysisNote, setAnalysisNote] = React.useState('')
+      const [templates, setTemplates] = React.useState([])
+      const [selectedTemplate, setSelectedTemplate] = React.useState('')
+      const [preview, setPreview] = React.useState(null)
+      const [cacheCost, setCacheCost] = React.useState(null)
+      const [tplDraft, setTplDraft] = React.useState({ type: 'tool-only', n: 3, round: 8 })
+      const [importText, setImportText] = React.useState('')
 
       const snapshot = useChat ? useChat((s) => s) : null
       const turns = React.useMemo(() => turnsOf(snapshot), [snapshot])
@@ -944,8 +1039,13 @@ window.__ModuleLoader__.load({
       const a = answers.find((x) => x.key === leftKey)
       const b = answers.find((x) => x.key === rightKey)
       const third = answers.find((x) => x.key === thirdKey && x.key !== leftKey && x.key !== rightKey) ?? null
-      const result = a && b && a.key !== b.key ? (third ? compare3(a.text, b.text, third.text) : compare(a.text, b.text)) : null
-      const colCount = third ? 3 : 2
+      // P0-3: pairwise diff ignores the third answer unless "共同差异" is on.
+      const result = a && b && a.key !== b.key
+        ? (third && diffView === 'common' ? compare3(a.text, b.text, third.text) : compare(a.text, b.text))
+        : null
+      const isCommon = Boolean(third && diffView === 'common')
+      const commonRows = isCommon && result ? result.rows : null
+      const colCount = isCommon ? 3 : 2
       const labels = colCount === 3 ? ['左', '中', '右'] : ['左', '右']
       const query = filter.trim().toLowerCase()
       const rows = (result?.rows ?? [])
@@ -1017,6 +1117,185 @@ window.__ModuleLoader__.load({
           setRuleNote('规则接口失败：' + (err?.message ?? err))
           return null
         }
+      }
+
+      // ---- on-demand panel data: compare history (P0-2) ----
+      React.useEffect(() => {
+        if (mode !== 'compare' || !sessionArg || typeof fetch !== 'function') return undefined
+        let alive = true
+        api('history?session=' + encodeURIComponent(sessionArg))
+          .then((r) => { if (alive) setHistory(Array.isArray(r?.entries) ? r.entries : []) })
+          .catch(() => { if (alive) setHistory([]) })
+        return () => { alive = false }
+      }, [mode, sessionArg])
+
+      // ---- on-demand panel data: analysis / templates (P1/P2/P3/P4) ----
+      // Only loaded when the drop tab is open — never on the pre-step path.
+      const loadAnalysis = React.useCallback(() => {
+        if (!sessionArg || typeof fetch !== 'function') return
+        api('analyze?session=' + encodeURIComponent(sessionArg))
+          .then((r) => {
+            setAnalysis(r)
+            setAnalysisNote(r?.error ? '分析失败：' + r.error : '')
+          })
+          .catch((err) => setAnalysisNote('分析接口不可用：' + (err?.message ?? err)))
+      }, [sessionArg])
+      React.useEffect(() => {
+        if (mode !== 'drop' || !sessionArg) return
+        loadAnalysis()
+        api('templates')
+          .then((r) => setTemplates(Array.isArray(r?.templates) ? r.templates : []))
+          .catch(() => {})
+      }, [mode, sessionArg])
+      const refreshAfterRule = (r) => {
+        setRules(r)
+        loadAnalysis()
+      }
+
+      // P2-1: estimate the cache prefix that will be invalidated by a rule.
+      const estimateCache = (from) => {
+        if (!sessionArg || !from) return
+        api('cache-cost?session=' + encodeURIComponent(sessionArg) + '&from=' + from)
+          .then((r) => setCacheCost(r))
+          .catch(() => setCacheCost(null))
+      }
+
+      // ---- P1/P2/P3: analysis-driven panels (drop mode only) ----
+      const applySuggestion = async (s) => {
+        estimateCache(s.from)
+        const r = await postRule('drop', { from: s.from, to: s.to })
+        if (r) { refreshAfterRule(r); setFlash(`已应用建议 #${s.from}–#${s.to}`) }
+      }
+      const doInstantiate = (tpl) => {
+        if (!sessionArg || !tpl) return
+        api('instantiate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ session: sessionArg, template: tpl }),
+        })
+          .then((r) => setPreview(r))
+          .catch(() => setPreview(null))
+      }
+      const doTemplateWrite = async (op, payload) => {
+        try {
+          const r = await api('templates/write', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ op, ...payload }),
+          })
+          setTemplates(Array.isArray(r?.templates) ? r.templates : [])
+          setAnalysisNote('')
+          return r
+        } catch (err) {
+          setAnalysisNote('模板操作失败：' + (err?.message ?? err))
+          return null
+        }
+      }
+      const analysisPanels = () => {
+        const nodes = []
+        const sugg = Array.isArray(analysis?.suggestions) ? analysis.suggestions : []
+        nodes.push(
+          h(
+            'div',
+            { key: 'sugg', className: 'sc-sect' },
+            h('div', { className: 'sc-sect-h' }, '剔除建议', h('button', { className: 'sc-btn', onClick: loadAnalysis }, '刷新')),
+            analysisNote ? h('div', { className: 'sc-dim' }, analysisNote) : null,
+            sugg.length
+              ? h('div', null, ...sugg.map((s, i) =>
+                  h(
+                    'div',
+                    { key: 's' + i, className: 'sc-sugg' },
+                    h('span', { className: 'sc-sugg-tag' }, s.kind),
+                    h('span', { className: 'sc-sugg-body' }, s.reason),
+                    h('button', { className: 'sc-btn', onClick: () => applySuggestion(s) }, '应用')
+                  )
+                ))
+              : h('div', { className: 'sc-dim' }, analysis ? '当前会话暂无剔除建议。' : '加载中…')
+          )
+        )
+        const beh = Array.isArray(analysis?.behavior) ? analysis.behavior : []
+        if (beh.length) {
+          const rowCells = (list) => h('span', null, ...list.map((t, j) =>
+            h('span', { key: j, style: { marginRight: 10 } },
+              `#${t.turn} ${t.chars}字 工具${t.tools}`,
+              t.missing ? h('span', { className: 'sc-miss' }, ' 疑似缺失') : null)))
+          nodes.push(
+            h(
+              'div',
+              { key: 'beh', className: 'sc-sect' },
+              h('div', { className: 'sc-sect-h' }, '剔除前后行为对比（每次应用后 3 轮）'),
+              h(
+                'table',
+                { className: 'sc-btable' },
+                h('thead', null, h('tr', null, h('th', null, '阶段'), h('th', null, '轮 / 字数 / 工具 / 缺失表述'))),
+                h(
+                  'tbody',
+                  null,
+                  ...beh.flatMap((b, i) => [
+                    h('tr', { key: 'bh' + i }, h('td', { colSpan: 2 }, `应用 ${clock(new Date(b.appliedAt).getTime())}`)),
+                    ...(b.before?.length ? [h('tr', { key: 'bb' + i }, h('td', null, '前'), h('td', null, rowCells(b.before)))] : []),
+                    ...(b.after?.length ? [h('tr', { key: 'ba' + i }, h('td', null, '后'), h('td', null, rowCells(b.after)))] : []),
+                  ])
+                )
+              )
+            )
+          )
+        }
+        // P3 template list / instantiate / import-export.
+        const tpls = Array.isArray(templates) ? templates : []
+        nodes.push(
+          h(
+            'div',
+            { key: 'tpl', className: 'sc-sect' },
+            h('div', { className: 'sc-sect-h' }, '剔除模板', h('button', { className: 'sc-btn', onClick: () => {
+              const t = { id: 'tpl-' + Date.now(), type: tplKind, config: tplKind === 'first-n' ? { n: Number(tplN) || 1 } : tplKind === 'before-round' ? { round: Number(tplRound) || 1 } : {} }
+              doTemplatesWrite('add', { template: t })
+            } }, '保存当前模板')),
+            h(
+              'div',
+              { className: 'sc-plan' },
+              h('select', { className: 'sc-input', value: tplKind, onChange: (e) => setTplKind(e.target.value) },
+                h('option', { value: 'tool-only' }, 'tool-only（纯工具轮）'),
+                h('option', { value: 'first-n' }, 'first-n（前 N 轮）'),
+                h('option', { value: 'before-round' }, 'before-round（某轮之前）')),
+              tplKind === 'first-n' ? h('input', { className: 'sc-input', type: 'number', min: 1, value: tplN, onChange: (e) => setTplN(e.target.value) }) : null,
+              tplKind === 'before-round' ? h('input', { className: 'sc-input', type: 'number', min: 2, value: tplRound, onChange: (e) => setTplRound(e.target.value) }) : null
+            ),
+            tpls.length
+              ? h('div', null, ...tpls.map((t, i) =>
+                  h(
+                    'div',
+                    { key: 'tp' + i, className: 'sc-sugg' },
+                    h('span', { className: 'sc-sugg-tag' }, t.type),
+                    h('span', { className: 'sc-sugg-body' }, t.config?.n != null ? `前 ${t.config.n} 轮` : t.config?.round != null ? `第 ${t.config.round} 轮之前` : '全部纯工具轮'),
+                    h('button', { className: 'sc-btn', onClick: () => {
+                      api('instantiate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: sessionArg, template: t }) })
+                        .then(setPreview).catch(() => {})
+                    } }, '预览'),
+                    h('button', { className: 'sc-btn', onClick: () => doTemplatesWrite('remove', { id: t.id }) }, '删除')
+                  )
+                ))
+              : h('div', { className: 'sc-dim' }, '暂无模板。'),
+            preview
+              ? h('div', { className: 'sc-cost' }, `实例化预览（估算）：${Array.isArray(preview.ranges) && preview.ranges.length ? preview.ranges.map((r) => `#${r[0]}–#${r[1]}`).join('、') : '无匹配区间'}${preview.estTokens != null ? ` · 约 ${compactTok(preview.estTokens)} tok` : ''}`, h('button', { className: 'sc-btn', onClick: async () => {
+                  for (const [f, t] of (preview.ranges ?? [])) { const r = await postRule('drop', { from: f, to: t }); if (r) setRules(r) }
+                  loadAnalysis()
+                } }, '应用到会话'))
+              : null,
+            h('div', { className: 'sc-plan' },
+              h('button', { className: 'sc-btn', onClick: () => copy(JSON.stringify(tpls, null, 2), '已复制模板 JSON') }, '导出模板'),
+              h('button', { className: 'sc-btn', onClick: () => {
+                try {
+                  const arr = JSON.parse(importText)
+                  if (Array.isArray(arr)) doTemplatesWrite('replace', { templates: arr })
+                  else setAnalysisNote('导入失败：需要 JSON 数组')
+                } catch (e) { setAnalysisNote('导入失败：' + e.message) }
+              } }, '导入模板'),
+              h('input', { className: 'sc-input', placeholder: '粘贴模板 JSON', value: importText, onChange: (e) => setImportText(e.target.value) })
+            )
+          )
+        )
+        return nodes
       }
 
       // ---- compare body: VS header + metric table + one card pair per block ----
@@ -1114,7 +1393,9 @@ window.__ModuleLoader__.load({
           h('span', { className: 'sc-mlabel' }, label, hot ? h('b', { className: 'sc-mhot' }, hot) : null),
           ...values.map((v, i) => h('span', { key: i, className: 'sc-mval' + (bigIndex === i ? ' big' : '') }, v))
         )
-      const cols = [a, b, third].filter(Boolean)
+      // In pairwise mode the third answer is excluded from the VS header/metrics
+      // even when a third picker value is retained for the common-diff view.
+      const cols = isCommon ? [a, b, third].filter(Boolean) : [a, b].filter(Boolean)
       const chars = cols.map((x) => x.chars)
       const delta = b ? b.chars - a.chars : 0
       const bigIdx = chars.length > 1 ? chars.indexOf(Math.max(...chars)) : 0
@@ -1123,10 +1404,26 @@ window.__ModuleLoader__.load({
       const uc = usageParts(third && third.usage)
       const usages = [ua, ub, uc].slice(0, cols.length)
       const hasUsage = usages.some(Boolean)
+      // P0-1: the summary is the first thing the reader sees — similarity,
+      // added/removed/modified paragraph counts and the token delta.
+      const sm = result?.summary ?? null
+      const diffSummary = sm
+        ? h(
+            'div',
+            { key: 'summary', className: 'sc-mrow' },
+            h('span', { className: 'sc-mlabel' }, '差异摘要'),
+            h(
+              'span',
+              { className: 'sc-mspan' },
+              `相似度 ${sm.similarityPct}% · 新增 ${sm.added} · 删除 ${sm.removed} · 修改 ${sm.modified} · token 差 ${sm.tokenDelta > 0 ? '+' : ''}${sm.tokenDelta}`
+            )
+          )
+        : null
       const metrics = result && a && b
         ? h(
             'div',
             { className: 'sc-metrics' },
+            diffSummary,
             mrow('字数', chars.map(String), delta ? `差 ${Math.abs(delta)}` : '', bigIdx),
             h(
               'div',
@@ -1135,7 +1432,9 @@ window.__ModuleLoader__.load({
               h(
                 'span',
                 { className: 'sc-mspan' },
-                `${result.stats.total} 段 · 相同 ${result.stats.same} · 改动 ${result.stats.changed} · 仅单侧 ${result.stats.only}`
+                third
+                  ? `${result.stats.total} 段 · 相同 ${result.stats.same} · 改动 ${result.stats.changed} · 仅左 ${result.stats.onlyA} · 仅中 ${result.stats.onlyB} · 仅右 ${result.stats.onlyC}`
+                  : `${result.stats.total} 段 · 相同 ${result.stats.same} · 改动 ${result.stats.changed} · 仅单侧 ${result.stats.only}`
               )
             ),
             hasUsage ? mrow('用量', usages.map((u) => num(u?.total))) : null,
@@ -1190,12 +1489,49 @@ window.__ModuleLoader__.load({
         headNodes.push(vh(i, ans, shown.length))
       })
 
+      // P0-2: click a history entry to re-select that pair/turns.
+      const historyPanel = history.length
+        ? h(
+            'div',
+            { className: 'sc-metrics' },
+            h('div', { className: 'sc-mrow' }, h('span', { className: 'sc-mlabel' }, '对比历史'), h('span', { className: 'sc-mspan' }, `本地记录 ${history.length} 条`)),
+            ...history.slice(0, 30).map((e, i) =>
+              h(
+                'button',
+                {
+                  key: 'h' + i,
+                  type: 'button',
+                  className: 'sc-mi',
+                  onClick: () => {
+                    const left = answers.find((x) => x.turn === e.from)
+                    const right = answers.find((x) => x.turn === e.to)
+                    if (left) setLeftKey(left.key)
+                    if (right) setRightKey(right.key)
+                    if (e.third) {
+                      const t = answers.find((x) => x.turn === e.third)
+                      if (t) setThirdKey(t.key)
+                    }
+                    setShowHistory(false)
+                  },
+                },
+                h('span', { className: 'sc-mi-text' }, `${clock(new Date(e.time).getTime())}  #${e.from}×#${e.to}${e.third ? `×#${e.third}` : ''}  相似 ${e.similarityPct}% · 差异段 ${e.changedParagraphs}`)
+              )
+            )
+          )
+        : null
+
       const body = h(
         'div',
         { className: 'sc-body' },
         h('div', { className: 'sc-vshead' }, headNodes),
-        metrics,
-        secs.length ? secs : h('div', { className: 'sc-note' }, query ? '没有段落命中这个关键词。' : '当前选择没有可对比的差异。')
+        showHistory
+          ? historyPanel || h('div', { className: 'sc-note' }, '这个会话还没有对比记录。执行一次 CLI compare 后会出现在这里。')
+          : h(
+              React.Fragment,
+              null,
+              metrics,
+              secs.length ? secs : h('div', { className: 'sc-note' }, query ? '没有段落命中这个关键词。' : '当前选择没有可对比的差异。')
+            )
       )
 
       // ---- drop mode: pick a turn range, copy a CLI command that records the rule ----
@@ -1272,8 +1608,24 @@ window.__ModuleLoader__.load({
         )
       }
 
-      const turnRows = turns.map((t, i) =>
-        h(
+      // P4: type labels + cross-turn tool dependencies, from the on-demand
+      // analyze payload (never from the pre-step path).
+      const structByTurn = new Map()
+      for (const s of (Array.isArray(analysis?.structure) ? analysis.structure : [])) structByTurn.set(s.index, s)
+      const typeMeta = {
+        'tool-cycle': { txt: '工具轮', cls: 'sc-ttag-tool' },
+        'assistant-final': { txt: '最终回答', cls: 'sc-ttag-final' },
+        'user-only': { txt: '纯用户', cls: 'sc-ttag-user' },
+        mixed: { txt: '混合', cls: '' },
+      }
+      const badgeOf = (turn) => {
+        const s = structByTurn.get(turn)
+        const meta = typeMeta[s?.type] ?? typeMeta.mixed
+        return h('span', { className: 'sc-ttag ' + meta.cls, title: s?.type ?? 'mixed' }, meta.txt)
+      }
+      const turnRows = turns.map((t, i) => {
+        const s = structByTurn.get(t.turn)
+        return h(
           'div',
           {
             key: `t${t.turn}`,
@@ -1283,14 +1635,30 @@ window.__ModuleLoader__.load({
           },
           h('span', { className: 'sc-dim' }, `#${t.turn}`),
           h('span', { className: 'sc-dim' }, t.time ? clock(t.time) : ''),
-          h('span', null, t.question || '（无提问文本）'),
+          badgeOf(t.turn),
+          h('span', null,
+            t.question || '（无提问文本）',
+            s?.deps?.length ? h('span', { className: 'sc-tdep', title: '本轮工具调用依赖更早的轮次' }, ` ↳依赖 #${s.deps.join(',#')}`) : null
+          ),
           h(
             'span',
             { className: 'sc-stat sc-tok', title: '按每轮 prompt 增量的实测值估算；没有用量记录的轮按字数折算' },
             `${t.chars} 字 · 约 ${compactTok(plan.weights[i])} tok`
           )
         )
-      )
+      })
+
+      // P4-2: warn when a selected drop range would orphan a later turn's tool
+      // dependency (a call that references a dropped turn's result).
+      const depWarnings = []
+      if (dropFrom > 0) {
+        for (const s of structByTurn.values()) {
+          if (s.index >= dropFrom && s.index <= dropTo) continue
+          if (s.index <= dropTo) continue
+          const hit = (s.deps ?? []).filter((d) => d >= dropFrom && d <= dropTo)
+          if (hit.length) depWarnings.push(`剔除第 ${hit.join('、')} 轮可能导致第 ${s.index} 轮的工具调用缺少前置结果`)
+        }
+      }
 
       const cmds =
         dropFrom > 0
@@ -1343,9 +1711,21 @@ window.__ModuleLoader__.load({
               )
             : h('span', { className: 'sc-dim' }, ruleNote || '无'),
           rules && Array.isArray(rules.dropTurns) && rules.dropTurns.length
-            ? h('button', { key: 'clear-all', className: 'sc-btn', onClick: () => postRule('undrop', { all: true }) }, '全部撤销')
+            ? h('button', { key: 'clear-all', className: 'sc-btn', onClick: async () => { await postRule('undrop', { all: true }); loadAnalysis() } }, '全部撤销')
             : null,
           h('span', { className: 'sc-grow' }),
+          dropFrom > 0
+            ? h(
+                'button',
+                {
+                  key: 'estimate',
+                  className: 'sc-btn',
+                  title: '估算这次规则变更会让多少缓存前缀失效',
+                  onClick: () => estimateCache(dropFrom),
+                },
+                '估算缓存代价'
+              )
+            : null,
           dropFrom > 0
             ? h(
                 'button',
@@ -1353,15 +1733,33 @@ window.__ModuleLoader__.load({
                   key: 'apply',
                   className: 'sc-btn',
                   onClick: async () => {
+                    estimateCache(dropFrom)
                     const r = await postRule('drop', { from: dropFrom, to: dropTo })
-                    if (r) setFlash(`已生效 #${dropFrom}–#${dropTo}`)
+                    if (r) { refreshAfterRule(r); setFlash(`已生效 #${dropFrom}–#${dropTo}`) }
                   },
                 },
                 '应用当前区间'
               )
             : null
         ),
+        // P2-3: every applied rule triggers a cache rebuild on the next request.
+        rules && Array.isArray(rules.dropTurns) && rules.dropTurns.length
+          ? h('div', { className: 'sc-cost' }, '下次请求将触发缓存重建（缓存冷却即时生效，规则每轮重读）。')
+          : null,
+        // P2-1: the estimate is explicitly labelled, never a promise of real cost.
+        cacheCost
+          ? h(
+              'div',
+              { className: 'sc-cost' },
+              `估算：本次规则变更从 #${cacheCost.from} 起改写，约 ${compactTok(cacheCost.prefixTokens ?? 0)} tok 缓存前缀失效，下次请求需重建。`
+            )
+          : null,
+        // P1/P2/P3: on-demand analysis panels, rendered only in drop mode.
+        ...analysisPanels(),
         h('div', { className: 'sc-turns', ref: turnsRef }, turnRows),
+        depWarnings.length
+          ? h('div', { className: 'sc-cost' }, depWarnings.map((w, i) => h('div', { key: 'dw' + i }, '⚠ ' + w)))
+          : null,
         cmds,
         h('div', { className: 'sc-note', style: { padding: '0 14px 12px' } }, droppedTurns > 0 ? `规则写进 ~/.dsh/scalpel-drop.json 后，下一轮起第 ${dropFrom}–${dropTo} 轮不再发给模型（原始会话记录不动，界面也不消失）。` : '选好区间后，复制下面的命令在任何终端执行；dry 只打印规则、不落盘。')
       )
@@ -1402,6 +1800,20 @@ window.__ModuleLoader__.load({
                 { key: 'view', className: 'sc-viewseg' },
                 h('button', { type: 'button', 'data-on': viewMode === 'side' ? 'true' : 'false', onClick: () => setViewMode('side') }, '并排'),
                 h('button', { type: 'button', 'data-on': viewMode === 'line' ? 'true' : 'false', onClick: () => setViewMode('line') }, '行级')
+              ),
+              // P0-3: switch between pairwise diff and the three-way common-diff view.
+              third
+                ? h(
+                    'div',
+                    { key: 'diffview', className: 'sc-viewseg' },
+                    h('button', { type: 'button', 'data-on': diffView === 'pair' ? 'true' : 'false', onClick: () => setDiffView('pair') }, '两两差异'),
+                    h('button', { type: 'button', 'data-on': diffView === 'common' ? 'true' : 'false', onClick: () => setDiffView('common') }, '共同差异')
+                  )
+                : null,
+              h(
+                'button',
+                { key: 'hist', className: 'sc-btn', 'data-on': showHistory ? 'true' : 'false', title: '查看落盘的对比历史', onClick: () => setShowHistory((v) => !v) },
+                '对比历史'
               ),
               pairs.length > 0
                 ? h(Picker, {
